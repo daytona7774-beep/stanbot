@@ -39,6 +39,7 @@ local KNIFE_WORDS = {"knife", "dagger", "blade"}
 local SPAWN_PROTECT = 1   -- Sekunden Schonzeit nach Ziel-Respawn, bevor .kill/.lkill angreifen (Spawn-Schutz)
 local BOT_SPAWN_PROTECT = 1  -- Sekunden, die der Bot nach seinem EIGENEN Respawn noch sicher im Void bleibt,
                               -- bevor er sich wieder zeigt / mitmischt (eigene Spawn-Protection abwarten)
+local KILL_HIDE_TIME = 3     -- Sekunden, die der Bot nach einem Kill (.kill/.lkill/...) im Void verschwindet
 
 -- Waffen-Erkennung / Reload
 local AMMO_NAME = "Ammo"        -- FILL: Name des Munitions-Werts im Tool, falls anders (.ammo zeigt was gefunden wird)
@@ -916,12 +917,11 @@ local function jobLoop(j)
                 end
             end
         else
-            -- Nach dem Kill: 1 Sekunde (SPAWN_PROTECT) im Void verstecken, statt sofort
-            -- sichtbar stehen zu bleiben oder beim Loop sofort wieder ranzugehen - das ist
-            -- dieselbe Schonzeit, die auch beim Ziel-Respawn respektiert wird.
+            -- Nach dem Kill: KILL_HIDE_TIME Sekunden im Void verstecken, statt sofort sichtbar
+            -- stehen zu bleiben oder beim Loop sofort wieder ranzugehen.
             if state == "dead" then
                 j.deadSince = j.deadSince or os.clock()
-                local protecting = os.clock() - j.deadSince < SPAWN_PROTECT
+                local protecting = os.clock() - j.deadSince < KILL_HIDE_TIME
                 j.hiding = protecting
                 if not protecting and not j.loop then
                     if j.bring then return end
@@ -1739,20 +1739,23 @@ local SENTRY = (function()
             return
         end
 
+        -- Tag-Check laeuft JEDEN Frame, unabhaengig davon ob gerade ein HP-Drop-Fenster offen
+        -- ist. Vorher wurde der Tag nur INNERHALB eines Pending-Fensters geprueft, das erst durch
+        -- ein Humanoid.Health-Event ausgeloest wird - bildet dieses Spiel Schaden am Geschuetzten
+        -- (teilweise oder ganz) NICHT ueber Humanoid.Health ab, wuerde nie ein Fenster geoeffnet
+        -- und der Tag NIE geprueft werden, egal wie gut er ist. Jetzt ist der Tag der primaere,
+        -- vom Health-Event komplett unabhaengige Weg: jeder, der den Geschuetzten trifft, wird
+        -- markiert, sobald der Tag auf ihn zeigt.
+        local tagHit = creatorTagAttacker(prot, hum)
+        if tagHit then
+            markTarget(tagHit)
+            pending = nil
+        end
+
         if pending then
-            local tagHit = creatorTagAttacker(prot, hum)
-            if tagHit then
-                pending = nil
-                markTarget(tagHit)
-            else
-                -- vorher: im K.O. (strict) wurde der Positions-Scan komplett uebersprungen und
-                -- nur auf den "creator"-Tag gewartet. Bei Stomp-Kills kommt dieser Tag praktisch
-                -- nie rechtzeitig (oder gar nicht) an - der Angreifer wurde dadurch NIE gefunden,
-                -- solange der Geschuetzte im K.O. lag. Jetzt laeuft der Scan immer.
-                scanCandidates(prot, pChar, pending.candidates, pending.strict)
-                if os.clock() >= pending.deadline then
-                    finalizePending()
-                end
+            scanCandidates(prot, pChar, pending.candidates, pending.strict)
+            if os.clock() >= pending.deadline then
+                finalizePending()
             end
         end
     end)
@@ -1947,16 +1950,18 @@ local BSENTRY = (function()
             return
         end
 
+        -- Tag-Check jeden Frame, unabhaengig vom HP-Drop-Fenster (siehe Sentry-Kommentar oben) -
+        -- der primaere, vom Health-Event unabhaengige Weg, den Angreifer zu finden.
+        local tagHit = creatorTagAttacker(hum)
+        if tagHit then
+            markTarget(tagHit)
+            pending = nil
+        end
+
         if pending then
-            local tagHit = creatorTagAttacker(hum)
-            if tagHit then
-                pending = nil
-                markTarget(tagHit)
-            else
-                scanCandidates(hrp, pending.candidates, pending.ko)
-                if os.clock() >= pending.deadline then
-                    finalizePending()
-                end
+            scanCandidates(hrp, pending.candidates, pending.ko)
+            if os.clock() >= pending.deadline then
+                finalizePending()
             end
         end
     end)

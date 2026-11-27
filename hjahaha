@@ -36,6 +36,7 @@ local WEAPON_TIME = 3
 local KILL_TIMEOUT = 20
 local BRING_TIMEOUT = 30
 local KNIFE_WORDS = {"knife", "dagger", "blade"}
+local SPAWN_PROTECT = 1   -- Sekunden Schonzeit nach Ziel-Respawn, bevor .kill/.lkill angreifen (Spawn-Schutz)
 
 -- Waffen-Erkennung / Reload
 local AMMO_NAME = "Ammo"        -- FILL: Name des Munitions-Werts im Tool, falls anders (.ammo zeigt was gefunden wird)
@@ -846,6 +847,8 @@ local function jobLoop(j)
     local started = os.clock()
     local lastSwing, lastStomp, lastEquip, lastGrab = 0, 0, 0, 0
     local absentSince = nil
+    local lastTargetChar = nil
+    local spawnProtectUntil = 0
 
     while job == j do
         local plr = j.target
@@ -854,6 +857,16 @@ local function jobLoop(j)
 
         if state == "gone" and j.phase ~= "carry" then return end
         if j.timeout and os.clock() - started > j.timeout then return end
+
+        -- Zielcharakter hat gewechselt (frischer Respawn): kurze Schonzeit, bevor
+        -- wieder angegriffen wird (das Spiel haelt frisch gespawnte Spieler selbst
+        -- eine Weile unverwundbar, vorher wurde das ignoriert)
+        local tCharNow = plr.Character
+        if tCharNow ~= lastTargetChar then
+            lastTargetChar = tCharNow
+            spawnProtectUntil = os.clock() + SPAWN_PROTECT
+        end
+        local protectedSpawn = os.clock() < spawnProtectUntil
 
         local char, hrp, hum = getBotParts()
 
@@ -915,7 +928,7 @@ local function jobLoop(j)
                     end
                 elseif j.knockOnly then
                     -- Loopknock: warten, nicht stompen
-                elseif os.clock() - lastStomp > STOMP_INTERVAL then
+                elseif not protectedSpawn and os.clock() - lastStomp > STOMP_INTERVAL then
                     lastStomp = os.clock()
                     fireMain("Stomp")
                 end
@@ -945,7 +958,7 @@ local function jobLoop(j)
                         applyHitbox(tool)
                     elseif reloading(tool) then
                         tool = nil
-                    else
+                    elseif not protectedSpawn then
                         -- Silent Aim biegt Mouse.Hit/Target aufs Ziel um (fuer den echten,
                         -- spieleigenen Schuss), Force-Hit feuert zusaetzlich den direkten
                         -- Treffer am Server. Beides zusammen, nicht eins statt dem anderen.
@@ -953,7 +966,7 @@ local function jobLoop(j)
                         forceHit(tool, tChar)
                     end
 
-                    if tool and os.clock() - lastSwing > SWING_INTERVAL then
+                    if tool and not protectedSpawn and os.clock() - lastSwing > SWING_INTERVAL then
                         lastSwing = os.clock()
                         swing(tool, tChar)
                     end
@@ -1501,25 +1514,31 @@ end)
 local SENTRY = (function()
     local M = {}
 
-    local MIN_DROP = 1         -- Health-Verlust pro Frame, ab dem ein Treffer zaehlt (ignoriert Bluten/Regen)
-    local RANGE = 500          -- maximale Schussdistanz fuer die Angreifer-Erkennung
-    local AIM_DOT = 0.75       -- gelockert von 0.9: ein Einzelframe-Snapshot der Koerperausrichtung
-                                -- war fuer Projektilwaffen zu strikt (Replikations-Jitter)
+    -- Der eigentliche Fehler vorher: die Erkennung lief auf einem Heartbeat-Vergleich
+    -- "hp < curHP - MIN_DROP", also einer Momentaufnahme pro Frame. Trifft Tag-Replikation
+    -- und Health-Change nicht exakt denselben Frame (das ist normal, keine Garantie in Roblox),
+    -- oder ist der Schaden pro Treffer klein, kann das komplett durchrutschen, ohne dass
+    -- JEMALS ein Fenster geoeffnet wird - der Bot schlaegt dann nie zurueck.
+    -- Jetzt haengt die Erkennung direkt am Humanoid.Health-PropertyChangedSignal des
+    -- Geschuetzten: das Event feuert exakt dann, wenn der Client die Aenderung bekommt,
+    -- kein Rateschritt mehr noetig. Jeder HP-Verlust wird zusaetzlich IMMER geloggt
+    -- (nicht nur mit .spy on), damit sich pruefen laesst, ob ueberhaupt ein Signal ankommt.
+    local MIN_DROP = 0.05      -- praktisch jeder reale Verlust zaehlt (vorher 1 - zu hoch fuer
+                                -- Waffen mit kleinem Schaden pro Treffer)
+    local RANGE = 500          -- maximale Schussdistanz fuer die Positions-Erkennung
+    local AIM_DOT = 0.7        -- Einzelframe-Snapshots der Koerperausrichtung sind bei
+                                -- Projektilwaffen durch Replikations-Jitter oft ungenau
     local MELEE_DIST = 12      -- Nahkampf-Distanz
     local MELEE_DOT = 0.6      -- Nahkampf: Blickrichtung zum Geschuetzten
     local RETRY = 5            -- Mindestabstand zwischen zwei Angriffs-Starts gegen dasselbe Target
-    local PENDING_WINDOW = 0.5 -- Sekunden: Creator-Tag repliziert manchmal 1-2 Frames NACH dem
-                                -- Health-Change (neue Instanz vs. reine Property-Aenderung laufen
-                                -- nicht zwingend im selben Replikations-Tick). Darum nicht nur einmal
-                                -- im selben Frame wie der HP-Drop pruefen, sondern ueber ein kurzes
-                                -- Fenster - das war der eigentliche Grund, warum Sentry trotz echtem
-                                -- Treffer keinen Angreifer fand.
+    local PENDING_WINDOW = 0.6 -- Sekunden Aufloesungsfenster nach einem erkannten HP-Verlust
 
     local on = false
     local protected = nil      -- der Spieler, der .sentry on gesendet hat
     local targets = {}         -- [UserId] = Player
     local retryAt = {}         -- [UserId] = Zeitpunkt, ab dem wieder angegriffen wird
-    local curHum, curHP, prevKO = nil, 0, false
+    local curHum, curHP = nil, 0
+    local healthConn = nil     -- Event-Verbindung auf das Humanoid.Health des Geschuetzten
     local saved = nil          -- Folgen-Zustand vor .sentry on
     local pending = nil        -- {deadline, strict, candidates = {[uid] = {player, score}}}
 
@@ -1531,12 +1550,53 @@ local SENTRY = (function()
         return p == LocalPlayer or p == protected or isAllowed(p)
     end
 
+    local function unbindHealth()
+        if healthConn then
+            healthConn:Disconnect()
+            healthConn = nil
+        end
+    end
+
+    -- Feuert sofort bei jeder Health-Aenderung des Geschuetzten (Event, kein Polling-Delay).
+    -- Oeffnet ein Aufloesungsfenster, sobald die HP wirklich gesunken sind, und loggt JEDEN
+    -- erkannten Verlust unbedingt - so sieht man direkt im Log, ob das Signal ueberhaupt ankommt.
+    local function onHealthSignal(hum, pChar)
+        if not on then return end
+        local hp = hum.Health
+        if hp < curHP - MIN_DROP then
+            log("Sentry: HP-Verlust erkannt |", protected and protected.Name or "?", "| HP",
+                string.format("%.1f", curHP), "->", string.format("%.1f", hp))
+            if not pending then
+                pending = {deadline = os.clock() + PENDING_WINDOW, strict = isKO(pChar), candidates = {}}
+            end
+        end
+        curHP = hp
+    end
+
+    -- (Re-)bindet die Event-Verbindung ans aktuelle Humanoid des Geschuetzten. Noetig bei
+    -- .sentry on, bei jedem Respawn und bei jedem K.O.-Ragdoll-Humanoid-Swap.
+    local function bindHumanoid(hum, pChar)
+        unbindHealth()
+        curHum = hum
+        curHP = hum and hum.Health or 0
+        pending = nil
+        if hum then
+            healthConn = hum:GetPropertyChangedSignal("Health"):Connect(function()
+                local prot = protected
+                local pc = prot and prot.Character
+                if pc and pc:FindFirstChildOfClass("Humanoid") == hum then
+                    onHealthSignal(hum, pc)
+                end
+            end)
+        end
+    end
+
     function M.disable()
         local prot, sv = protected, saved
         on = false
         protected = nil
+        unbindHealth()
         curHum = nil
-        prevKO = false
         saved = nil
         pending = nil
 
@@ -1563,9 +1623,6 @@ local SENTRY = (function()
 
         on = true
         protected = issuer
-        curHum = nil
-        prevKO = false
-        pending = nil
         table.clear(targets)
         table.clear(retryAt)
 
@@ -1574,14 +1631,18 @@ local SENTRY = (function()
         summoned = true
         master = issuer
 
+        local pChar = issuer.Character
+        local hum = pChar and pChar:FindFirstChildOfClass("Humanoid")
+        bindHumanoid(hum, pChar)
+
         notify("Sentry an: schuetzt " .. issuer.Name)
-        log("Sentry an | Geschuetzt:", issuer.Name)
+        log("Sentry an | Geschuetzt:", issuer.Name, "| Humanoid gebunden:", tostring(hum ~= nil))
     end
 
     function M.isOn() return on end
 
     -- reiner Tag-Check, wird waehrend eines offenen Aufloesungsfensters JEDEN Frame
-    -- erneut aufgerufen (statt nur einmal), um die Replikations-Verzoegerung abzufangen
+    -- erneut aufgerufen (der Tag kann 1-2 Frames NACH dem Health-Change replizieren)
     local function creatorTagAttacker(prot, hum)
         local tag = hum:FindFirstChild("creator")
         local v = tag and tag.Value
@@ -1648,18 +1709,18 @@ local SENTRY = (function()
         pending = nil
         if best then
             markTarget(best)
-        elseif spyOn then
+        else
+            -- immer loggen, nicht nur mit .spy on: fehlt der Angreifer trotz erkanntem
+            -- HP-Verlust, ist das die naechste Stelle zum Pruefen (Tag fehlt + Positions-
+            -- Scan findet niemanden -> Sichtlinie/Distanz/Winkel pruefen oder RANGE/AIM_DOT lockern)
             log("Sentry: Aufloesungsfenster abgelaufen, kein Angreifer gefunden | strict:", tostring(strict))
         end
     end
 
-    -- Schadens-Monitor: jeder Health-Verlust des Geschuetzten oeffnet ein kurzes
-    -- Aufloesungsfenster (PENDING_WINDOW). Darin wird der Creator-Tag JEDEN Frame neu
-    -- geprueft - erscheint er, ist das der Angreifer, fertig. Erscheint er bis zum
-    -- Fensterende nicht (oder prevKO war schon true -> strict, kein Fallback erlaubt),
-    -- entscheidet der ueber das ganze Fenster gesammelte beste Positions-/Blickrichtungs-
-    -- Kandidat. Genau das hat vorher gefehlt: der alte Code hat Tag UND Position nur
-    -- einmal, im selben Frame wie der HP-Drop, geprueft.
+    -- Laeuft jeden Frame: haelt die Event-Bindung aktuell (Respawn / K.O.-Ragdoll-Swap)
+    -- und loest ein offenes Aufloesungsfenster auf (Tag-Check jeden Frame + Positions-Scan).
+    -- Der eigentliche Trigger (HP-Verlust -> Fenster oeffnen) laeuft nicht mehr hier,
+    -- sondern im Health-Event oben - das ist der Kern des Fixes.
     RunService.Heartbeat:Connect(function()
         if not alive() or not on then pending = nil return end
 
@@ -1672,15 +1733,12 @@ local SENTRY = (function()
         local pChar = prot.Character
         local hum = pChar and pChar:FindFirstChildOfClass("Humanoid")
         if not hum then
-            curHum = nil
-            pending = nil
+            if curHum then bindHumanoid(nil, nil) end
             return
         end
 
-        local koNow = isKO(pChar)
         if hum ~= curHum then
-            curHum, curHP, prevKO = hum, hum.Health, koNow
-            pending = nil
+            bindHumanoid(hum, pChar)
             return
         end
 
@@ -1698,12 +1756,6 @@ local SENTRY = (function()
                 end
             end
         end
-
-        local hp = hum.Health
-        if hp < curHP - MIN_DROP and not pending then
-            pending = {deadline = os.clock() + PENDING_WINDOW, strict = prevKO, candidates = {}}
-        end
-        curHP, prevKO = hp, koNow
     end)
 
     -- naechstes Target: das dem Geschuetzten naechste lebende/K.O.-Target

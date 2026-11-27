@@ -1503,10 +1503,17 @@ local SENTRY = (function()
 
     local MIN_DROP = 1         -- Health-Verlust pro Frame, ab dem ein Treffer zaehlt (ignoriert Bluten/Regen)
     local RANGE = 500          -- maximale Schussdistanz fuer die Angreifer-Erkennung
-    local AIM_DOT = 0.9        -- Fernkampf: Angreifer muss auf den Geschuetzten zielen
+    local AIM_DOT = 0.75       -- gelockert von 0.9: ein Einzelframe-Snapshot der Koerperausrichtung
+                                -- war fuer Projektilwaffen zu strikt (Replikations-Jitter)
     local MELEE_DIST = 12      -- Nahkampf-Distanz
     local MELEE_DOT = 0.6      -- Nahkampf: Blickrichtung zum Geschuetzten
     local RETRY = 5            -- Mindestabstand zwischen zwei Angriffs-Starts gegen dasselbe Target
+    local PENDING_WINDOW = 0.5 -- Sekunden: Creator-Tag repliziert manchmal 1-2 Frames NACH dem
+                                -- Health-Change (neue Instanz vs. reine Property-Aenderung laufen
+                                -- nicht zwingend im selben Replikations-Tick). Darum nicht nur einmal
+                                -- im selben Frame wie der HP-Drop pruefen, sondern ueber ein kurzes
+                                -- Fenster - das war der eigentliche Grund, warum Sentry trotz echtem
+                                -- Treffer keinen Angreifer fand.
 
     local on = false
     local protected = nil      -- der Spieler, der .sentry on gesendet hat
@@ -1514,6 +1521,7 @@ local SENTRY = (function()
     local retryAt = {}         -- [UserId] = Zeitpunkt, ab dem wieder angegriffen wird
     local curHum, curHP, prevKO = nil, 0, false
     local saved = nil          -- Folgen-Zustand vor .sentry on
+    local pending = nil        -- {deadline, strict, candidates = {[uid] = {player, score}}}
 
     local ray = RaycastParams.new()
     ray.FilterType = Enum.RaycastFilterType.Exclude
@@ -1530,6 +1538,7 @@ local SENTRY = (function()
         curHum = nil
         prevKO = false
         saved = nil
+        pending = nil
 
         if job and targets[job.target.UserId] then job = nil end
         if resume and resume.job and targets[resume.job.target.UserId] then resume.job = nil end
@@ -1556,6 +1565,7 @@ local SENTRY = (function()
         protected = issuer
         curHum = nil
         prevKO = false
+        pending = nil
         table.clear(targets)
         table.clear(retryAt)
 
@@ -1570,22 +1580,24 @@ local SENTRY = (function()
 
     function M.isOn() return on end
 
-    -- Wer hat Schaden gemacht? 1) creator-Tag am Humanoid, 2) sonst: lebender Spieler mit
-    -- freier Schusslinie, der mit Waffe auf den Geschuetzten zielt (bzw. im Nahkampf davor steht).
-    -- Kein Kandidat (Fall-/Umgebungsschaden, Bluten) -> kein Target.
-    -- strict = true: nur der creator-Tag zaehlt (der Geschuetzte war schon K.O.)
-    local function findAttacker(prot, pChar, hum, strict)
+    -- reiner Tag-Check, wird waehrend eines offenen Aufloesungsfensters JEDEN Frame
+    -- erneut aufgerufen (statt nur einmal), um die Replikations-Verzoegerung abzufangen
+    local function creatorTagAttacker(prot, hum)
         local tag = hum:FindFirstChild("creator")
         local v = tag and tag.Value
         if typeof(v) == "Instance" and v:IsA("Player") and v ~= prot and not exempt(v) then
             return v
         end
-        if strict then return nil end
+        return nil
+    end
 
+    -- sammelt pro Kandidat den besten (hoechsten) Dot-Wert ueber das ganze Fenster,
+    -- statt nur eine Momentaufnahme eines einzigen Frames zu bewerten - Projektiltreffer
+    -- zeigen die tatsaechliche Schuetzen-Ausrichtung oft erst 1-2 Frames spaeter sauber
+    local function scanCandidates(prot, pChar, store)
         local pRoot = pChar:FindFirstChild("HumanoidRootPart")
-        if not pRoot then return nil end
+        if not pRoot then return end
 
-        local best, bestScore = nil, -math.huge
         for _, p in ipairs(Players:GetPlayers()) do
             if not exempt(p) then
                 local c = p.Character
@@ -1607,18 +1619,49 @@ local SENTRY = (function()
 
                         if clear then
                             local score = dot - dist / 10000
-                            if score > bestScore then best, bestScore = p, score end
+                            local cur = store[p.UserId]
+                            if not cur or score > cur.score then
+                                store[p.UserId] = {player = p, score = score}
+                            end
                         end
                     end
                 end
             end
         end
-        return best
     end
 
-    -- Schadens-Monitor: jeder Health-Verlust des Geschuetzten wird auf einen Angreifer geprueft
+    local function markTarget(attacker)
+        if attacker and not targets[attacker.UserId] then
+            targets[attacker.UserId] = attacker
+            retryAt[attacker.UserId] = nil
+            notify("Sentry: Target " .. attacker.Name)
+            log("Sentry: Target markiert", attacker.Name)
+        end
+    end
+
+    local function finalizePending()
+        local best, bestScore = nil, -math.huge
+        for _, c in pairs(pending.candidates) do
+            if c.score > bestScore then best, bestScore = c.player, c.score end
+        end
+        local strict = pending.strict
+        pending = nil
+        if best then
+            markTarget(best)
+        elseif spyOn then
+            log("Sentry: Aufloesungsfenster abgelaufen, kein Angreifer gefunden | strict:", tostring(strict))
+        end
+    end
+
+    -- Schadens-Monitor: jeder Health-Verlust des Geschuetzten oeffnet ein kurzes
+    -- Aufloesungsfenster (PENDING_WINDOW). Darin wird der Creator-Tag JEDEN Frame neu
+    -- geprueft - erscheint er, ist das der Angreifer, fertig. Erscheint er bis zum
+    -- Fensterende nicht (oder prevKO war schon true -> strict, kein Fallback erlaubt),
+    -- entscheidet der ueber das ganze Fenster gesammelte beste Positions-/Blickrichtungs-
+    -- Kandidat. Genau das hat vorher gefehlt: der alte Code hat Tag UND Position nur
+    -- einmal, im selben Frame wie der HP-Drop, geprueft.
     RunService.Heartbeat:Connect(function()
-        if not alive() or not on then return end
+        if not alive() or not on then pending = nil return end
 
         local prot = protected
         if not prot or not prot.Parent then
@@ -1628,25 +1671,37 @@ local SENTRY = (function()
 
         local pChar = prot.Character
         local hum = pChar and pChar:FindFirstChildOfClass("Humanoid")
-        if not hum then curHum = nil return end
+        if not hum then
+            curHum = nil
+            pending = nil
+            return
+        end
 
         local koNow = isKO(pChar)
         if hum ~= curHum then
             curHum, curHP, prevKO = hum, hum.Health, koNow
+            pending = nil
             return
         end
 
-        local hp = hum.Health
-        if hp < curHP - MIN_DROP then
-            -- War der Geschuetzte schon im Frame davor K.O., ist es Bluten: nur der Tag zaehlt.
-            -- Der Schuss, der ihn K.O. schlaegt, zaehlt voll mit (Uebergang im selben Frame).
-            local attacker = findAttacker(prot, pChar, hum, prevKO)
-            if attacker and not targets[attacker.UserId] then
-                targets[attacker.UserId] = attacker
-                retryAt[attacker.UserId] = nil
-                notify("Sentry: Target " .. attacker.Name)
-                log("Sentry: Target markiert", attacker.Name)
+        if pending then
+            local tagHit = creatorTagAttacker(prot, hum)
+            if tagHit then
+                pending = nil
+                markTarget(tagHit)
+            else
+                if not pending.strict then
+                    scanCandidates(prot, pChar, pending.candidates)
+                end
+                if os.clock() >= pending.deadline then
+                    finalizePending()
+                end
             end
+        end
+
+        local hp = hum.Health
+        if hp < curHP - MIN_DROP and not pending then
+            pending = {deadline = os.clock() + PENDING_WINDOW, strict = prevKO, candidates = {}}
         end
         curHP, prevKO = hp, koNow
     end)

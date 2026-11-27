@@ -565,6 +565,10 @@ end
 local function computeGoal(hrp)
     local j = job
 
+    if j and j.hiding then
+        return CFrame.new(getVoidCFrame().Position)
+    end
+
     if j and j.phase == "carry" then
         local issuerHrp = getRoot(j.issuer) or getRoot(getOwner())
         if issuerHrp then
@@ -912,10 +916,21 @@ local function jobLoop(j)
                 end
             end
         else
-            if state == "dead" and not j.loop then
-                if j.bring then return end
-                j.killed = true
-                return
+            -- Nach dem Kill: 1 Sekunde (SPAWN_PROTECT) im Void verstecken, statt sofort
+            -- sichtbar stehen zu bleiben oder beim Loop sofort wieder ranzugehen - das ist
+            -- dieselbe Schonzeit, die auch beim Ziel-Respawn respektiert wird.
+            if state == "dead" then
+                j.deadSince = j.deadSince or os.clock()
+                local protecting = os.clock() - j.deadSince < SPAWN_PROTECT
+                j.hiding = protecting
+                if not protecting and not j.loop then
+                    if j.bring then return end
+                    j.killed = true
+                    return
+                end
+            else
+                j.deadSince = nil
+                j.hiding = false
             end
 
             if hrp and state == "ko" then
@@ -1527,10 +1542,6 @@ local SENTRY = (function()
     local saved = nil          -- Folgen-Zustand vor .sentry on
     local pending = nil        -- {deadline, strict, candidates = {[uid] = {player, score}}}
 
-    local ray = RaycastParams.new()
-    ray.FilterType = Enum.RaycastFilterType.Exclude
-    pcall(function() ray.RespectCanCollide = true end)
-
     local function exempt(p)
         return p == LocalPlayer or p == protected or isAllowed(p)
     end
@@ -1637,9 +1648,14 @@ local SENTRY = (function()
         return nil
     end
 
-    -- sammelt pro Kandidat den besten (hoechsten) Dot-Wert ueber das ganze Fenster,
-    -- statt nur eine Momentaufnahme eines einzigen Frames zu bewerten - Projektiltreffer
-    -- zeigen die tatsaechliche Schuetzen-Ausrichtung oft erst 1-2 Frames spaeter sauber
+    -- Sammelt JEDEN Hostile in Reichweite als Kandidat, nicht nur die, die Sichtlinie/Winkel
+    -- exakt treffen. Der vorherige Raycast-Sichtlinien-Check war der naechste stille Blocker:
+    -- schon ein Prop, ein Geländer oder ein anderer Spieler zwischen Schuetze und Geschuetztem
+    -- liess "clear" false werden, der Kandidat flog komplett raus - Ergebnis war wieder
+    -- "kein Angreifer gefunden", obwohl der Angreifer die ganze Zeit sichtbar nebenan stand.
+    -- Jetzt bekommt JEDER Hostile in Reichweite einen Basis-Score (naeher = besser), Nahkampf/
+    -- Stomp und klar ausgerichtete Schuetzen werden nur noch BEVORZUGT, nie als einziges Kriterium
+    -- vorausgesetzt - lieber eine Rache-Attacke auf den falschen Nachbarn als gar keine.
     local function scanCandidates(prot, pChar, store, ko)
         local pRoot = pChar:FindFirstChild("HumanoidRootPart")
         if not pRoot then return end
@@ -1654,25 +1670,17 @@ local SENTRY = (function()
                     local dist = dir.Magnitude
                     if dist > 0.1 and dist <= RANGE then
                         local dot = phrp.CFrame.LookVector:Dot(dir.Unit)
-                        -- Im K.O. zaehlt reine Naehe als Stomp-Kandidat, OHNE Blickrichtung zu
-                        -- verlangen - ein Stomp braucht keine praezise Ausrichtung, die alte
-                        -- Dot-Pflicht hat genau diesen (haeufigsten) Fall durchrutschen lassen.
                         local melee = dist <= MELEE_DIST and (ko or dot >= MELEE_DOT)
-                        local ranged = (not melee) and dot >= AIM_DOT and c:FindFirstChildOfClass("Tool") ~= nil
+                        local hasTool = c:FindFirstChildOfClass("Tool") ~= nil
+                        local aimed = (not melee) and dot >= AIM_DOT and hasTool
 
-                        local clear = melee
-                        if not melee and ranged then
-                            ray.FilterDescendantsInstances = {c, pChar}
-                            clear = workspace:Raycast(phrp.Position, dir, ray) == nil
-                        end
+                        local score = -dist / 10000
+                        if melee then score = score + 2
+                        elseif aimed then score = score + 1 end
 
-                        if clear then
-                            local score = dot - dist / 10000
-                            if melee then score = score + 1 end -- Nahkampf/Stomp-Treffer bevorzugen
-                            local cur = store[p.UserId]
-                            if not cur or score > cur.score then
-                                store[p.UserId] = {player = p, score = score}
-                            end
+                        local cur = store[p.UserId]
+                        if not cur or score > cur.score then
+                            store[p.UserId] = {player = p, score = score}
                         end
                     end
                 end
@@ -1820,10 +1828,6 @@ local BSENTRY = (function()
     local targets = {}
     local retryAt = {}
 
-    local ray = RaycastParams.new()
-    ray.FilterType = Enum.RaycastFilterType.Exclude
-    pcall(function() ray.RespectCanCollide = true end)
-
     local function exempt(p)
         return p == LocalPlayer or isAllowed(p)
     end
@@ -1889,21 +1893,16 @@ local BSENTRY = (function()
                     if dist > 0.1 and dist <= RANGE then
                         local dot = phrp.CFrame.LookVector:Dot(dir.Unit)
                         local melee = dist <= MELEE_DIST and (ko or dot >= MELEE_DOT)
-                        local ranged = (not melee) and dot >= AIM_DOT and c:FindFirstChildOfClass("Tool") ~= nil
+                        local hasTool = c:FindFirstChildOfClass("Tool") ~= nil
+                        local aimed = (not melee) and dot >= AIM_DOT and hasTool
 
-                        local clear = melee
-                        if not melee and ranged then
-                            ray.FilterDescendantsInstances = {c, LocalPlayer.Character}
-                            clear = workspace:Raycast(phrp.Position, dir, ray) == nil
-                        end
+                        local score = -dist / 10000
+                        if melee then score = score + 2
+                        elseif aimed then score = score + 1 end
 
-                        if clear then
-                            local score = dot - dist / 10000
-                            if melee then score = score + 1 end
-                            local cur = store[p.UserId]
-                            if not cur or score > cur.score then
-                                store[p.UserId] = {player = p, score = score}
-                            end
+                        local cur = store[p.UserId]
+                        if not cur or score > cur.score then
+                            store[p.UserId] = {player = p, score = score}
                         end
                     end
                 end

@@ -37,6 +37,8 @@ local KILL_TIMEOUT = 20
 local BRING_TIMEOUT = 30
 local KNIFE_WORDS = {"knife", "dagger", "blade"}
 local SPAWN_PROTECT = 1   -- Sekunden Schonzeit nach Ziel-Respawn, bevor .kill/.lkill angreifen (Spawn-Schutz)
+local BOT_SPAWN_PROTECT = 1  -- Sekunden, die der Bot nach seinem EIGENEN Respawn noch sicher im Void bleibt,
+                              -- bevor er sich wieder zeigt / mitmischt (eigene Spawn-Protection abwarten)
 
 -- Waffen-Erkennung / Reload
 local AMMO_NAME = "Ammo"        -- FILL: Name des Munitions-Werts im Tool, falls anders (.ammo zeigt was gefunden wird)
@@ -72,7 +74,7 @@ local SELFDEF_MIN_DOT = 0.95
 -- Force Reset
 local RESET_LOCK = 3          -- so lange bleibt der Bot nach dem Tod komplett blockiert
 local RESPAWN_GIVEUP = 120    -- danach nur noch alle 5s ein Versuch
-local VOID_DEPTH = 150        -- wie weit unter FallenPartsDestroyHeight der Bot gehalten wird
+local VOID_DEPTH = 150        -- wie weit unter FallenPartsDestroyHeight der Bot gehalten wird (Kill-Phase)
 
 local function getVoidCFrame()
     local h = workspace.FallenPartsDestroyHeight
@@ -194,7 +196,9 @@ local auraState = nil
 
 local botResetting = false   -- kurzer Lock direkt nach dem Tod
 local resetActive = false    -- true solange der Force Reset laeuft (step() steht still)
-local resetChar = nil        -- der Charakter, der gerade resettet wird
+local resetHolding = false   -- true: Bot ist schon respawnt, wird aber noch sicher im Void gehalten
+                              -- (eigene Spawn-Protection), bis resetHolding wieder false wird
+local resetChar = nil        -- der Charakter, der gerade resettet/gehalten wird
 local resume = nil           -- laufender Reset-Versuch
 local resetCooldownUntil = 0
 local resetCount = 0
@@ -612,7 +616,7 @@ local lastCollideClean = 0
 
 local function step()
     -- waehrend des Force Resets laeuft step() NICHT, sonst zieht es den Bot
-    -- aus dem Void-Fall zurueck (das war der Grund, warum der Reset haengen blieb)
+    -- aus dem Void-Fall (oder dem Post-Spawn-Hold) zurueck
     if not alive() or botResetting or resetActive then return end
     local char, hrp, hum = getBotParts()
     if not hrp then return end
@@ -1056,7 +1060,11 @@ task.spawn(function()
 end)
 
 ---------------------------------------------------------------------
--- Aura (nur Revolver/Doublebarrel) + Selbstschutz
+-- Aura (nur Revolver/Doublebarrel)
+-- Der alte, immer aktive Heartbeat-Polling-Selbstschutz ("hp < lastBotHealth" pro Frame)
+-- wurde entfernt - gleicher Beweis-Fehler wie urspruenglich bei Sentry (siehe unten):
+-- ein Snapshot-Vergleich pro Frame verpasst Treffer, wenn Health-Change und Tag-Replikation
+-- nicht im selben Frame ankommen. Ersatz: das event-basierte .bsentry weiter unten.
 ---------------------------------------------------------------------
 local function auraExempt(p)
     return p == LocalPlayer or isAllowed(p) or auraWL[p.UserId] == true
@@ -1080,68 +1088,6 @@ local function pickAuraTarget(center)
     end
     return best, bestState
 end
-
-local function findBotAttacker(hum)
-    local tag = hum:FindFirstChild("creator")
-    local v = tag and tag.Value
-    if typeof(v) == "Instance" and v:IsA("Player") and v ~= LocalPlayer and not isOwner(v) then
-        return v
-    end
-
-    local _, hrp = getBotParts()
-    if not hrp then return nil end
-
-    local best, bestDot = nil, SELFDEF_MIN_DOT
-    for _, p in ipairs(Players:GetPlayers()) do
-        if p ~= LocalPlayer and not isOwner(p) then
-            local c = p.Character
-            local phrp = c and c:FindFirstChild("HumanoidRootPart")
-            local phum = c and c:FindFirstChildOfClass("Humanoid")
-            if phrp and phum and phum.Health > 0 and c:FindFirstChildOfClass("Tool") then
-                local dir = getBotPos(hrp) - phrp.Position
-                local dist = dir.Magnitude
-                if dist > 0 and dist <= SELFDEF_RANGE then
-                    local dot = phrp.CFrame.LookVector:Dot(dir.Unit)
-                    if dot > bestDot then best, bestDot = p, dot end
-                end
-            end
-        end
-    end
-    return best
-end
-
--- Selbstschutz: immer aktiv, unabhaengig von Aura/Summon. Jeder der dem Bot
--- Schaden zufuegt wird sofort angegriffen (gekillt + bei KO gestompt), ausser
--- waehrend einer aktiven .bring-Carry-Phase (die wird nicht unterbrochen).
-local lastBotHum, lastBotHealth = nil, 0
-
-RunService.Heartbeat:Connect(function()
-    if resetActive then
-        lastBotHum = nil
-        return
-    end
-    if job and job.phase == "carry" then
-        lastBotHum = nil
-        return
-    end
-    local _, _, hum = getBotParts()
-    if not hum then lastBotHum = nil return end
-
-    if hum ~= lastBotHum then
-        lastBotHum, lastBotHealth = hum, hum.Health
-        return
-    end
-
-    local hp = hum.Health
-    if hp < lastBotHealth then
-        local attacker = findBotAttacker(hum)
-        if attacker and (not job or job.target ~= attacker) then
-            log("Selbstschutz: Angreifer", attacker.Name)
-            startJob(attacker, "guns", false, false, auraMaster or master or getOwner())
-        end
-    end
-    lastBotHealth = hp
-end)
 
 task.spawn(function()
     local lastSwing, lastStomp, lastEquip, lastNoWeapon = 0, 0, 0, 0
@@ -1260,8 +1206,31 @@ local function voidDrop()
     end)
 end
 
+-- Post-Spawn-Hold: der neue Charakter LEBT bereits, soll sich aber noch nicht zeigen/bewegen,
+-- solange die eigene Spawn-Protection laeuft. Nutzt die sichere Idle-Void-Position
+-- (getVoidCFrame, 25 Studs unter der Destroy-Hoehe) statt der destruktiven voidY-Tiefe von
+-- voidDrop - sonst wuerde der frische Spawn durch die Fallen-Parts-Zerstoerung selbst
+-- wieder geloescht werden und der Reset liefe endlos im Kreis.
+local function holdDrop()
+    local char = LocalPlayer.Character
+    if not char or char ~= resetChar then return end
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hrp then return end
+
+    pcall(function()
+        hrp.Anchored = false
+        hrp:SetNetworkOwner(LocalPlayer)
+        hrp.AssemblyAngularVelocity = Vector3.zero
+        hrp.AssemblyLinearVelocity = Vector3.zero
+        hrp.CFrame = getVoidCFrame()
+        if hum then hum.PlatformStand = true end
+    end)
+end
+
 RunService.Heartbeat:Connect(function()
-    if alive() and resetActive then voidDrop() end
+    if not alive() or not resetActive then return end
+    if resetHolding then holdDrop() else voidDrop() end
 end)
 
 -- direkter Health/State-Kill, falls wirklich ein echter Tod moeglich ist
@@ -1372,6 +1341,7 @@ local function onBotDied()
     resume = r
     botResetting = true
     resetActive = true
+    resetHolding = false
     resetChar = LocalPlayer.Character
     local deadChar = resetChar
     job = nil -- alte Job-Schleife beendet sich
@@ -1457,6 +1427,21 @@ local function onBotDied()
             return
         end
 
+        -- Charakter ist wieder da und lebt - trotzdem noch kurz sicher im Void halten
+        -- (eigene Spawn-Protection), bevor er sich zeigt und wieder mitmischt
+        resetChar = LocalPlayer.Character
+        resetHolding = true
+        local holdUntil = os.clock() + BOT_SPAWN_PROTECT
+        while resume == r and os.clock() < holdUntil do
+            task.wait(0.05)
+        end
+        resetHolding = false
+
+        if resume ~= r then
+            log("Reset #" .. myCount .. " abgebrochen (im Post-Spawn-Hold)")
+            return
+        end
+
         log("Reset #" .. myCount .. " fertig nach", string.format("%.1fs", os.clock() - t0),
             "| Versuche:", attempt)
         resume = nil
@@ -1529,9 +1514,9 @@ local SENTRY = (function()
     local AIM_DOT = 0.7        -- Einzelframe-Snapshots der Koerperausrichtung sind bei
                                 -- Projektilwaffen durch Replikations-Jitter oft ungenau
     local MELEE_DIST = 12      -- Nahkampf-Distanz
-    local MELEE_DOT = 0.6      -- Nahkampf: Blickrichtung zum Geschuetzten
+    local MELEE_DOT = 0.6      -- Nahkampf: Blickrichtung zum Geschuetzten (nur ausserhalb K.O.)
     local RETRY = 5            -- Mindestabstand zwischen zwei Angriffs-Starts gegen dasselbe Target
-    local PENDING_WINDOW = 0.6 -- Sekunden Aufloesungsfenster nach einem erkannten HP-Verlust
+    local PENDING_WINDOW = 0.75 -- Sekunden Aufloesungsfenster nach einem erkannten HP-Verlust
 
     local on = false
     local protected = nil      -- der Spieler, der .sentry on gesendet hat
@@ -1655,7 +1640,7 @@ local SENTRY = (function()
     -- sammelt pro Kandidat den besten (hoechsten) Dot-Wert ueber das ganze Fenster,
     -- statt nur eine Momentaufnahme eines einzigen Frames zu bewerten - Projektiltreffer
     -- zeigen die tatsaechliche Schuetzen-Ausrichtung oft erst 1-2 Frames spaeter sauber
-    local function scanCandidates(prot, pChar, store)
+    local function scanCandidates(prot, pChar, store, ko)
         local pRoot = pChar:FindFirstChild("HumanoidRootPart")
         if not pRoot then return end
 
@@ -1669,8 +1654,11 @@ local SENTRY = (function()
                     local dist = dir.Magnitude
                     if dist > 0.1 and dist <= RANGE then
                         local dot = phrp.CFrame.LookVector:Dot(dir.Unit)
-                        local melee = dist <= MELEE_DIST and dot >= MELEE_DOT
-                        local ranged = dot >= AIM_DOT and c:FindFirstChildOfClass("Tool") ~= nil
+                        -- Im K.O. zaehlt reine Naehe als Stomp-Kandidat, OHNE Blickrichtung zu
+                        -- verlangen - ein Stomp braucht keine praezise Ausrichtung, die alte
+                        -- Dot-Pflicht hat genau diesen (haeufigsten) Fall durchrutschen lassen.
+                        local melee = dist <= MELEE_DIST and (ko or dot >= MELEE_DOT)
+                        local ranged = (not melee) and dot >= AIM_DOT and c:FindFirstChildOfClass("Tool") ~= nil
 
                         local clear = melee
                         if not melee and ranged then
@@ -1680,6 +1668,7 @@ local SENTRY = (function()
 
                         if clear then
                             local score = dot - dist / 10000
+                            if melee then score = score + 1 end -- Nahkampf/Stomp-Treffer bevorzugen
                             local cur = store[p.UserId]
                             if not cur or score > cur.score then
                                 store[p.UserId] = {player = p, score = score}
@@ -1713,7 +1702,7 @@ local SENTRY = (function()
             -- immer loggen, nicht nur mit .spy on: fehlt der Angreifer trotz erkanntem
             -- HP-Verlust, ist das die naechste Stelle zum Pruefen (Tag fehlt + Positions-
             -- Scan findet niemanden -> Sichtlinie/Distanz/Winkel pruefen oder RANGE/AIM_DOT lockern)
-            log("Sentry: Aufloesungsfenster abgelaufen, kein Angreifer gefunden | strict:", tostring(strict))
+            log("Sentry: Aufloesungsfenster abgelaufen, kein Angreifer gefunden | K.O.:", tostring(strict))
         end
     end
 
@@ -1748,9 +1737,11 @@ local SENTRY = (function()
                 pending = nil
                 markTarget(tagHit)
             else
-                if not pending.strict then
-                    scanCandidates(prot, pChar, pending.candidates)
-                end
+                -- vorher: im K.O. (strict) wurde der Positions-Scan komplett uebersprungen und
+                -- nur auf den "creator"-Tag gewartet. Bei Stomp-Kills kommt dieser Tag praktisch
+                -- nie rechtzeitig (oder gar nicht) an - der Angreifer wurde dadurch NIE gefunden,
+                -- solange der Geschuetzte im K.O. lag. Jetzt laeuft der Scan immer.
+                scanCandidates(prot, pChar, pending.candidates, pending.strict)
                 if os.clock() >= pending.deadline then
                     finalizePending()
                 end
@@ -1796,6 +1787,240 @@ local SENTRY = (function()
             M.disable()
             notify("Sentry aus: Geschuetzter hat den Server verlassen")
         end
+        targets[p.UserId] = nil
+        retryAt[p.UserId] = nil
+    end)
+
+    return M
+end)()
+
+---------------------------------------------------------------------
+-- BSentry (.bsentry on / .bsentry off)
+-- Schuetzt den BOT selbst (nicht einen anderen Spieler): jeder, der dem Bot Schaden
+-- zufuegt, wird angegriffen - sobald der Bot selbst Schaden nimmt und ihn erkennt, toetet
+-- er den Angreifer. Gleiche event-basierte Erkennung wie Sentry (siehe deren Kommentare),
+-- ersetzt den alten, fehleranfaelligen Heartbeat-Polling-Selbstschutz komplett.
+-- Eigene Funktion aus demselben Grund wie SENTRY: kein zusaetzlicher Top-Level-Variablenverbrauch.
+---------------------------------------------------------------------
+local BSENTRY = (function()
+    local M = {}
+
+    local MIN_DROP = 0.05
+    local RANGE = SELFDEF_RANGE
+    local AIM_DOT = 0.7
+    local MELEE_DIST = 12
+    local MELEE_DOT = 0.6
+    local RETRY = 5
+    local PENDING_WINDOW = 0.75
+
+    local on = false
+    local curHum, curHP = nil, 0
+    local healthConn = nil
+    local pending = nil
+    local targets = {}
+    local retryAt = {}
+
+    local ray = RaycastParams.new()
+    ray.FilterType = Enum.RaycastFilterType.Exclude
+    pcall(function() ray.RespectCanCollide = true end)
+
+    local function exempt(p)
+        return p == LocalPlayer or isAllowed(p)
+    end
+
+    -- waehrend eines Resets oder einer .bring-Carry-Phase wird nicht gebunden/angegriffen,
+    -- genau wie beim alten Selbstschutz
+    local function busy()
+        return resetActive or botResetting or (job and job.phase == "carry")
+    end
+
+    local function unbindHealth()
+        if healthConn then
+            healthConn:Disconnect()
+            healthConn = nil
+        end
+    end
+
+    local function onHealthSignal(hum, char)
+        if not on then return end
+        local hp = hum.Health
+        if hp < curHP - MIN_DROP then
+            log("BSentry: HP-Verlust erkannt | HP", string.format("%.1f", curHP), "->", string.format("%.1f", hp))
+            if not pending then
+                pending = {deadline = os.clock() + PENDING_WINDOW, ko = isKO(char), candidates = {}}
+            end
+        end
+        curHP = hp
+    end
+
+    local function bindHumanoid(hum)
+        unbindHealth()
+        curHum = hum
+        curHP = hum and hum.Health or 0
+        pending = nil
+        if hum then
+            healthConn = hum:GetPropertyChangedSignal("Health"):Connect(function()
+                local char = LocalPlayer.Character
+                if char and char:FindFirstChildOfClass("Humanoid") == hum then
+                    onHealthSignal(hum, char)
+                end
+            end)
+        end
+    end
+
+    local function creatorTagAttacker(hum)
+        local tag = hum:FindFirstChild("creator")
+        local v = tag and tag.Value
+        if typeof(v) == "Instance" and v:IsA("Player") and not exempt(v) then
+            return v
+        end
+        return nil
+    end
+
+    local function scanCandidates(hrp, store, ko)
+        for _, p in ipairs(Players:GetPlayers()) do
+            if not exempt(p) then
+                local c = p.Character
+                local phrp = c and c:FindFirstChild("HumanoidRootPart")
+                local phum = c and c:FindFirstChildOfClass("Humanoid")
+                if phrp and phum and phum.Health > 0 then
+                    local dir = getBotPos(hrp) - phrp.Position
+                    local dist = dir.Magnitude
+                    if dist > 0.1 and dist <= RANGE then
+                        local dot = phrp.CFrame.LookVector:Dot(dir.Unit)
+                        local melee = dist <= MELEE_DIST and (ko or dot >= MELEE_DOT)
+                        local ranged = (not melee) and dot >= AIM_DOT and c:FindFirstChildOfClass("Tool") ~= nil
+
+                        local clear = melee
+                        if not melee and ranged then
+                            ray.FilterDescendantsInstances = {c, LocalPlayer.Character}
+                            clear = workspace:Raycast(phrp.Position, dir, ray) == nil
+                        end
+
+                        if clear then
+                            local score = dot - dist / 10000
+                            if melee then score = score + 1 end
+                            local cur = store[p.UserId]
+                            if not cur or score > cur.score then
+                                store[p.UserId] = {player = p, score = score}
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    local function markTarget(attacker)
+        if attacker and not targets[attacker.UserId] then
+            targets[attacker.UserId] = attacker
+            retryAt[attacker.UserId] = nil
+            notify("BSentry: Target " .. attacker.Name)
+            log("BSentry: Target markiert", attacker.Name)
+        end
+    end
+
+    local function finalizePending()
+        local best, bestScore = nil, -math.huge
+        for _, c in pairs(pending.candidates) do
+            if c.score > bestScore then best, bestScore = c.player, c.score end
+        end
+        local ko = pending.ko
+        pending = nil
+        if best then
+            markTarget(best)
+        else
+            log("BSentry: Aufloesungsfenster abgelaufen, kein Angreifer gefunden | K.O.:", tostring(ko))
+        end
+    end
+
+    RunService.Heartbeat:Connect(function()
+        if not alive() or not on then pending = nil return end
+        if busy() then pending = nil return end
+
+        local char, hrp, hum = getBotParts()
+        if not hum then
+            if curHum then bindHumanoid(nil) end
+            return
+        end
+        if hum ~= curHum then
+            bindHumanoid(hum)
+            return
+        end
+
+        if pending then
+            local tagHit = creatorTagAttacker(hum)
+            if tagHit then
+                pending = nil
+                markTarget(tagHit)
+            else
+                scanCandidates(hrp, pending.candidates, pending.ko)
+                if os.clock() >= pending.deadline then
+                    finalizePending()
+                end
+            end
+        end
+    end)
+
+    local function pick()
+        local _, hrp = getBotParts()
+        local best, bestD = nil, math.huge
+        for uid, p in pairs(targets) do
+            local st = p.Parent and targetState(p) or "gone"
+            if st == "gone" or st == "dead" or exempt(p) then
+                targets[uid] = nil
+                retryAt[uid] = nil
+            elseif (st == "alive" or st == "ko") and os.clock() >= (retryAt[uid] or 0) then
+                local r = getRoot(p)
+                local d = (r and hrp) and (r.Position - hrp.Position).Magnitude or 1e6
+                if d < bestD then best, bestD = p, d end
+            end
+        end
+        return best
+    end
+
+    task.spawn(function()
+        while alive() do
+            task.wait(0.15)
+            if not on or busy() or job then continue end
+
+            local t = pick()
+            if t then
+                retryAt[t.UserId] = os.clock() + RETRY
+                log("BSentry: greift an", t.Name)
+                startJob(t, "guns", false, false, auraMaster or master or getOwner())
+            end
+        end
+    end)
+
+    function M.isOn() return on end
+
+    function M.enable()
+        if on then
+            notify("BSentry laeuft bereits")
+            return
+        end
+        on = true
+        table.clear(targets)
+        table.clear(retryAt)
+        local _, _, hum = getBotParts()
+        bindHumanoid(hum)
+        notify("BSentry an")
+        log("BSentry an")
+    end
+
+    function M.disable()
+        on = false
+        unbindHealth()
+        curHum = nil
+        pending = nil
+        if job and targets[job.target.UserId] then job = nil end
+        if resume and resume.job and targets[resume.job.target.UserId] then resume.job = nil end
+        table.clear(targets)
+        table.clear(retryAt)
+    end
+
+    Players.PlayerRemoving:Connect(function(p)
         targets[p.UserId] = nil
         retryAt[p.UserId] = nil
     end)
@@ -1876,6 +2101,7 @@ local commands = {
         if resume then resume.cancel = true end
         resume = nil
         resetActive = false
+        resetHolding = false
         resetChar = nil
         botResetting = false
         job = nil
@@ -1988,6 +2214,22 @@ commands.sentry = function(arg, issuer)
         log("Sentry aus")
     else
         notify("Nutzung: .sentry on | .sentry off")
+    end
+end
+
+commands.bsentry = function(arg)
+    if arg == "on" then
+        BSENTRY.enable()
+    elseif arg == "off" then
+        if not BSENTRY.isOn() then
+            notify("BSentry ist bereits aus")
+            return
+        end
+        BSENTRY.disable()
+        notify("BSentry aus")
+        log("BSentry aus")
+    else
+        notify("Nutzung: .bsentry on | .bsentry off")
     end
 end
 
